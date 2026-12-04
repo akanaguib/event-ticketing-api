@@ -11,6 +11,7 @@ import Stripe from 'stripe';
 import { DataSource, Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingStatus } from '../common/enums/booking-status.enum';
+import { MailService } from '../mail/mail.service';
 
 @Injectable()
 export class PaymentsService {
@@ -22,6 +23,7 @@ export class PaymentsService {
     @InjectRepository(Booking)
     private readonly bookingRepository: Repository<Booking>,
     private readonly dataSource: DataSource,
+    private readonly mailService: MailService,
   ) {
     const secretKey = this.configService.getOrThrow<string>('STRIPE_SECRET_KEY');
     this.stripe = new Stripe(secretKey);
@@ -131,47 +133,55 @@ export class PaymentsService {
   private async confirmBookingPayment(paymentIntent: Stripe.PaymentIntent) {
     const bookingId = paymentIntent.metadata?.bookingId;
 
-    await this.dataSource.transaction(async (manager) => {
-      const query = manager
-        .createQueryBuilder(Booking, 'booking')
-        .setLock('pessimistic_write');
+    const confirmedBookingId = await this.dataSource.transaction(
+      async (manager): Promise<string | null> => {
+        const query = manager
+          .createQueryBuilder(Booking, 'booking')
+          .setLock('pessimistic_write');
 
-      if (bookingId) {
-        query.where('booking.id = :bookingId', { bookingId });
-      } else {
-        query.where('booking.stripePaymentIntentId = :piId', {
-          piId: paymentIntent.id,
-        });
-      }
+        if (bookingId) {
+          query.where('booking.id = :bookingId', { bookingId });
+        } else {
+          query.where('booking.stripePaymentIntentId = :piId', {
+            piId: paymentIntent.id,
+          });
+        }
 
-      const booking = await query.getOne();
+        const booking = await query.getOne();
 
-      if (!booking) {
-        this.logger.warn(
-          `No booking found for succeeded PaymentIntent ${paymentIntent.id}`,
+        if (!booking) {
+          this.logger.warn(
+            `No booking found for succeeded PaymentIntent ${paymentIntent.id}`,
+          );
+          return null;
+        }
+
+        // Idempotency: ignore duplicate webhook deliveries
+        if (booking.status === BookingStatus.CONFIRMED) {
+          return null;
+        }
+
+        if (booking.status !== BookingStatus.PENDING) {
+          this.logger.warn(
+            `PaymentIntent ${paymentIntent.id} succeeded, but booking ${booking.id} is already ${booking.status}`,
+          );
+          return null;
+        }
+
+        booking.status = BookingStatus.CONFIRMED;
+        booking.stripePaymentIntentId = paymentIntent.id;
+        await manager.save(booking);
+
+        this.logger.log(
+          `Booking ${booking.id} confirmed via PaymentIntent ${paymentIntent.id}`,
         );
-        return;
-      }
 
-      // Idempotency: ignore duplicate webhook deliveries
-      if (booking.status === BookingStatus.CONFIRMED) {
-        return;
-      }
+        return booking.id;
+      },
+    );
 
-      if (booking.status !== BookingStatus.PENDING) {
-        this.logger.warn(
-          `PaymentIntent ${paymentIntent.id} succeeded, but booking ${booking.id} is already ${booking.status}`,
-        );
-        return;
-      }
-
-      booking.status = BookingStatus.CONFIRMED;
-      booking.stripePaymentIntentId = paymentIntent.id;
-      await manager.save(booking);
-
-      this.logger.log(
-        `Booking ${booking.id} confirmed via PaymentIntent ${paymentIntent.id}`,
-      );
-    });
+    if (confirmedBookingId) {
+      await this.mailService.enqueueBookingConfirmation(confirmedBookingId);
+    }
   }
 }

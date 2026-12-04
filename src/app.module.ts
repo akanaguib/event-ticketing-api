@@ -10,6 +10,7 @@ import { AuthModule } from './auth/auth.module';
 import { BookingsModule } from './bookings/bookings.module';
 import { getDatabaseConfig } from './config/database.config';
 import { EventsModule } from './events/events.module';
+import { MailModule } from './mail/mail.module';
 import { PaymentsModule } from './payments/payments.module';
 import { UsersModule } from './users/users.module';
 
@@ -49,6 +50,7 @@ import { UsersModule } from './users/users.module';
     UsersModule,
     EventsModule,
     BookingsModule,
+    MailModule,
     PaymentsModule,
   ],
   controllers: [AppController],

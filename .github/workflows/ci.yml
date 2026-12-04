@@ -73,6 +73,12 @@ jobs:
           STRIPE_SECRET_KEY=sk_test_ci_placeholder
           STRIPE_WEBHOOK_SECRET=whsec_ci_placeholder
           QR_SIGNING_SECRET=ci_qr_signing_secret_change_me
+          MAIL_HOST=localhost
+          MAIL_PORT=1025
+          MAIL_SECURE=false
+          MAIL_USER=
+          MAIL_PASS=
+          MAIL_FROM=Event Ticketing <noreply@eventticketing.local>
           EOF
 
       - name: Build application

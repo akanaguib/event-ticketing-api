@@ -9,6 +9,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingStatus } from '../common/enums/booking-status.enum';
+import { MailService } from '../mail/mail.service';
 import { PaymentsService } from './payments.service';
 
 const mockStripe = {
@@ -30,12 +31,16 @@ describe('PaymentsService', () => {
   let paymentsService: PaymentsService;
   let bookingRepository: jest.Mocked<Repository<Booking>>;
   let dataSource: { transaction: jest.Mock };
+  let mailService: { enqueueBookingConfirmation: jest.Mock };
 
   const futureExpiry = new Date(Date.now() + 10 * 60 * 1000);
 
   beforeEach(async () => {
     dataSource = {
       transaction: jest.fn(),
+    };
+    mailService = {
+      enqueueBookingConfirmation: jest.fn().mockResolvedValue(undefined),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -61,6 +66,10 @@ describe('PaymentsService', () => {
         {
           provide: DataSource,
           useValue: dataSource,
+        },
+        {
+          provide: MailService,
+          useValue: mailService,
         },
       ],
     }).compile();
@@ -245,6 +254,10 @@ describe('PaymentsService', () => {
       expect(booking.status).toBe(BookingStatus.CONFIRMED);
       expect(booking.stripePaymentIntentId).toBe('pi_succeeded_123');
       expect(manager.save).toHaveBeenCalledWith(booking);
+      expect(mailService.enqueueBookingConfirmation).toHaveBeenCalledTimes(1);
+      expect(mailService.enqueueBookingConfirmation).toHaveBeenCalledWith(
+        'booking-1',
+      );
     });
 
     it('should be idempotent when booking is already CONFIRMED', async () => {
@@ -282,6 +295,7 @@ describe('PaymentsService', () => {
 
       expect(result).toEqual({ received: true });
       expect(manager.save).not.toHaveBeenCalled();
+      expect(mailService.enqueueBookingConfirmation).not.toHaveBeenCalled();
     });
   });
 });
