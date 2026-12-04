@@ -6,6 +6,7 @@ import nodemailer from 'nodemailer';
 import {
   MAIL_QUEUE,
   MailService,
+  SEND_BOOKING_CANCELLATION_JOB,
   SEND_BOOKING_CONFIRMATION_JOB,
 } from './mail.service';
 
@@ -91,7 +92,7 @@ describe('MailService', () => {
     });
   });
 
-  it('should enqueue booking confirmation mail job with retry and backoff policy', async () => {
+  it('should enqueue booking confirmation mail job with deterministic jobId and retry policy', async () => {
     await createTestingModule({});
 
     await mailService.enqueueBookingConfirmation('booking-1');
@@ -100,6 +101,7 @@ describe('MailService', () => {
       SEND_BOOKING_CONFIRMATION_JOB,
       { bookingId: 'booking-1' },
       {
+        jobId: 'booking-confirmation-booking-1',
         attempts: 3,
         backoff: {
           type: 'exponential',
@@ -108,6 +110,34 @@ describe('MailService', () => {
         removeOnComplete: true,
         removeOnFail: false,
       },
+    );
+  });
+
+  it('should enqueue unpaid and refunded cancellation jobs with distinct deterministic jobIds', async () => {
+    await createTestingModule({});
+
+    await mailService.enqueueBookingCancellation('booking-1', {
+      isRefunded: false,
+    });
+    expect(mailQueue.add).toHaveBeenCalledWith(
+      SEND_BOOKING_CANCELLATION_JOB,
+      { bookingId: 'booking-1' },
+      expect.objectContaining({
+        jobId: 'booking-cancellation-booking-1',
+        attempts: 3,
+      }),
+    );
+
+    await mailService.enqueueBookingCancellation('booking-1', {
+      isRefunded: true,
+    });
+    expect(mailQueue.add).toHaveBeenCalledWith(
+      SEND_BOOKING_CANCELLATION_JOB,
+      { bookingId: 'booking-1' },
+      expect.objectContaining({
+        jobId: 'booking-refund-booking-1',
+        attempts: 3,
+      }),
     );
   });
 
@@ -140,6 +170,27 @@ describe('MailService', () => {
           contentDisposition: 'inline',
         },
       ],
+    });
+  });
+
+  it('should send cancellation email without attachments', async () => {
+    await createTestingModule({
+      MAIL_FROM: 'Tickets <tickets@example.com>',
+    });
+
+    await mailService.sendBookingCancellationEmail({
+      to: 'attendee@example.com',
+      subject: 'Booking Cancelled & Refunded — Summit (TKT-123)',
+      html: '<p>Cancelled</p>',
+      text: 'Cancelled',
+    });
+
+    expect(mockTransporter.sendMail).toHaveBeenCalledWith({
+      from: 'Tickets <tickets@example.com>',
+      to: 'attendee@example.com',
+      subject: 'Booking Cancelled & Refunded — Summit (TKT-123)',
+      html: '<p>Cancelled</p>',
+      text: 'Cancelled',
     });
   });
 });

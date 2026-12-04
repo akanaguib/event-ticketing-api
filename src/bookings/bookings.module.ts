@@ -3,6 +3,8 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Event } from '../events/entities/event.entity';
 import { TicketTier } from '../events/entities/ticket-tier.entity';
+import { MailModule } from '../mail/mail.module';
+import { PaymentsModule } from '../payments/payments.module';
 import { BookingsController } from './bookings.controller';
 import { BookingsProcessor } from './bookings.processor';
 import { BookingsService } from './bookings.service';
@@ -14,6 +16,8 @@ import { Booking } from './entities/booking.entity';
     BullModule.registerQueue({
       name: 'bookings',
     }),
+    MailModule,
+    PaymentsModule,
   ],
   controllers: [BookingsController],
   providers: [BookingsService, BookingsProcessor],

@@ -1,5 +1,6 @@
 import { getQueueToken } from '@nestjs/bullmq';
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   ForbiddenException,
@@ -13,9 +14,12 @@ import { DataSource, Repository } from 'typeorm';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { BookingStatus } from '../common/enums/booking-status.enum';
 import { EventStatus } from '../common/enums/event-status.enum';
+import { PaymentStatus } from '../common/enums/payment-status.enum';
 import { Role } from '../common/enums/role.enums';
 import { Event } from '../events/entities/event.entity';
 import { TicketTier } from '../events/entities/ticket-tier.entity';
+import { MailService } from '../mail/mail.service';
+import { PaymentsService } from '../payments/payments.service';
 import { BookingsService } from './bookings.service';
 import { Booking } from './entities/booking.entity';
 import { signTicketCode, verifyQrToken } from './utils/ticket-qr.util';
@@ -28,6 +32,16 @@ describe('BookingsService', () => {
     findAndCount: jest.Mock;
     findOne: jest.Mock;
     find: jest.Mock;
+  };
+  let eventRepository: {
+    findOne: jest.Mock;
+  };
+  let paymentsService: {
+    cancelPaymentIntent: jest.Mock;
+    createRefund: jest.Mock;
+  };
+  let mailService: {
+    enqueueBookingCancellation: jest.Mock;
   };
   let dataSource: { transaction: jest.Mock };
 
@@ -100,6 +114,13 @@ describe('BookingsService', () => {
     dataSource = {
       transaction: jest.fn(),
     };
+    paymentsService = {
+      cancelPaymentIntent: jest.fn(),
+      createRefund: jest.fn(),
+    };
+    mailService = {
+      enqueueBookingCancellation: jest.fn().mockResolvedValue(undefined),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -137,12 +158,21 @@ describe('BookingsService', () => {
             }),
           },
         },
+        {
+          provide: PaymentsService,
+          useValue: paymentsService,
+        },
+        {
+          provide: MailService,
+          useValue: mailService,
+        },
       ],
     }).compile();
 
     bookingsService = module.get<BookingsService>(BookingsService);
     bookingsQueue = module.get(getQueueToken('bookings'));
     bookingRepository = module.get(getRepositoryToken(Booking));
+    eventRepository = module.get(getRepositoryToken(Event));
   });
 
   describe('create', () => {
@@ -253,7 +283,7 @@ describe('BookingsService', () => {
   });
 
   describe('cancel', () => {
-    it('should cancel a PENDING booking and restore tier availableQuantity', async () => {
+    it('should cancel a PENDING booking without calling Stripe and enqueue unpaid cancellation email', async () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
@@ -270,27 +300,209 @@ describe('BookingsService', () => {
 
       const event = {
         id: 'event-1',
+        organizerId: organizerUser.sub,
         startDate: futureDate,
       } as Event;
 
+      bookingRepository.findOne.mockResolvedValue({ ...booking });
+      eventRepository.findOne.mockResolvedValue(event);
       const { manager } = createManagerMock({ booking, tier, event });
       dataSource.transaction.mockImplementation((cb) => cb(manager));
 
       const result = await bookingsService.cancel('booking-1', ownerUser);
 
+      expect(paymentsService.cancelPaymentIntent).not.toHaveBeenCalled();
+      expect(paymentsService.createRefund).not.toHaveBeenCalled();
       expect(tier.availableQuantity).toBe(5);
       expect(result.status).toBe(BookingStatus.CANCELLED);
+      expect(result.cancelledBy).toBe(ownerUser.sub);
+      expect(result.cancelledAt).toBeInstanceOf(Date);
+      expect(result.paymentStatus).toBeUndefined();
+      expect(mailService.enqueueBookingCancellation).toHaveBeenCalledWith(
+        'booking-1',
+        { isRefunded: false },
+      );
+    });
+
+    it('should refund a CONFIRMED booking outside transaction, restore inventory, and enqueue refund email', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        ticketTierId: 'tier-1',
+        quantity: 2,
+        status: BookingStatus.CONFIRMED,
+        stripePaymentIntentId: 'pi_confirmed_123',
+        paymentStatus: PaymentStatus.SUCCEEDED,
+      } as Booking;
+
+      const tier = {
+        id: 'tier-1',
+        availableQuantity: 3,
+      } as TicketTier;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event;
+
+      bookingRepository.findOne.mockResolvedValue({ ...booking });
+      eventRepository.findOne.mockResolvedValue(event);
+      paymentsService.createRefund.mockResolvedValue({ refundId: 're_123' });
+      const { manager } = createManagerMock({ booking, tier, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      const result = await bookingsService.cancel('booking-1', ownerUser);
+
+      expect(paymentsService.createRefund).toHaveBeenCalledWith(
+        'pi_confirmed_123',
+        'refund-booking-1',
+      );
+      expect(tier.availableQuantity).toBe(5);
+      expect(result.status).toBe(BookingStatus.CANCELLED);
+      expect(result.paymentStatus).toBe(PaymentStatus.REFUNDED);
+      expect(result.stripeRefundId).toBe('re_123');
+      expect(result.refundedAt).toBeInstanceOf(Date);
+      expect(mailService.enqueueBookingCancellation).toHaveBeenCalledWith(
+        'booking-1',
+        { isRefunded: true },
+      );
+    });
+
+    it('should fall through to refund if PENDING PaymentIntent already succeeded on Stripe (Layer 1)', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        ticketTierId: 'tier-1',
+        quantity: 1,
+        status: BookingStatus.PENDING,
+        stripePaymentIntentId: 'pi_race_123',
+      } as Booking;
+
+      const tier = {
+        id: 'tier-1',
+        availableQuantity: 4,
+      } as TicketTier;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event;
+
+      bookingRepository.findOne.mockResolvedValue({ ...booking });
+      eventRepository.findOne.mockResolvedValue(event);
+      paymentsService.cancelPaymentIntent.mockResolvedValue(
+        'already_succeeded',
+      );
+      paymentsService.createRefund.mockResolvedValue({
+        refundId: 're_race_123',
+      });
+      const { manager } = createManagerMock({ booking, tier, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      const result = await bookingsService.cancel('booking-1', ownerUser);
+
+      expect(paymentsService.cancelPaymentIntent).toHaveBeenCalledWith(
+        'pi_race_123',
+      );
+      expect(paymentsService.createRefund).toHaveBeenCalledWith(
+        'pi_race_123',
+        'refund-booking-1',
+      );
+      expect(result.paymentStatus).toBe(PaymentStatus.REFUNDED);
+      expect(result.stripeRefundId).toBe('re_race_123');
+      expect(mailService.enqueueBookingCancellation).toHaveBeenCalledWith(
+        'booking-1',
+        { isRefunded: true },
+      );
+    });
+
+    it('should leave DB untouched if Stripe refund fails during cancellation', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        ticketTierId: 'tier-1',
+        quantity: 1,
+        status: BookingStatus.CONFIRMED,
+        stripePaymentIntentId: 'pi_fail_123',
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event;
+
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue(event);
+      paymentsService.createRefund.mockRejectedValue(
+        new BadGatewayException('Failed to process refund with Stripe'),
+      );
+
+      await expect(
+        bookingsService.cancel('booking-1', ownerUser),
+      ).rejects.toThrow(BadGatewayException);
+
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(mailService.enqueueBookingCancellation).not.toHaveBeenCalled();
+    });
+
+    it('should allow event ORGANIZER and ADMIN to cancel/refund even after event has started', async () => {
+      const pastStart = new Date(Date.now() - 60_000);
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        ticketTierId: 'tier-1',
+        quantity: 1,
+        status: BookingStatus.CONFIRMED,
+        stripePaymentIntentId: 'pi_org_123',
+      } as Booking;
+
+      const tier = {
+        id: 'tier-1',
+        availableQuantity: 4,
+      } as TicketTier;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: pastStart,
+      } as Event;
+
+      bookingRepository.findOne.mockResolvedValue({ ...booking });
+      eventRepository.findOne.mockResolvedValue(event);
+      paymentsService.createRefund.mockResolvedValue({
+        refundId: 're_org_123',
+      });
+      const { manager } = createManagerMock({ booking, tier, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      const result = await bookingsService.cancel('booking-1', organizerUser);
+
+      expect(result.status).toBe(BookingStatus.CANCELLED);
+      expect(result.cancelledBy).toBe(organizerUser.sub);
+      expect(result.stripeRefundId).toBe('re_org_123');
     });
 
     it('should reject cancellation if booking is already CANCELLED', async () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
+        eventId: 'event-1',
         status: BookingStatus.CANCELLED,
       } as Booking;
 
-      const { manager } = createManagerMock({ booking });
-      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue({
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event);
 
       await expect(
         bookingsService.cancel('booking-1', ownerUser),
@@ -303,18 +515,23 @@ describe('BookingsService', () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
+        eventId: 'event-1',
         status: BookingStatus.EXPIRED,
       } as Booking;
 
-      const { manager } = createManagerMock({ booking });
-      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue({
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event);
 
       await expect(
         bookingsService.cancel('booking-1', ownerUser),
       ).rejects.toThrow(new BadRequestException('Booking is already expired'));
     });
 
-    it('should reject cancellation after the event has started', async () => {
+    it('should reject attendee cancellation after the event has started', async () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
@@ -324,11 +541,12 @@ describe('BookingsService', () => {
 
       const event = {
         id: 'event-1',
+        organizerId: organizerUser.sub,
         startDate: new Date(Date.now() - 60_000),
       } as Event;
 
-      const { manager } = createManagerMock({ booking, event });
-      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue(event);
 
       await expect(
         bookingsService.cancel('booking-1', ownerUser),
@@ -339,15 +557,20 @@ describe('BookingsService', () => {
       );
     });
 
-    it('should throw ForbiddenException (403) when non-owner non-admin attempts to cancel', async () => {
+    it('should throw ForbiddenException (403) when non-owner non-admin non-event-organizer attempts to cancel', async () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
+        eventId: 'event-1',
         status: BookingStatus.PENDING,
       } as Booking;
 
-      const { manager } = createManagerMock({ booking });
-      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue({
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event);
 
       await expect(
         bookingsService.cancel('booking-1', otherUser),
@@ -356,21 +579,42 @@ describe('BookingsService', () => {
           'You do not have permission to cancel this booking',
         ),
       );
+
+      await expect(
+        bookingsService.cancel('booking-1', otherOrganizerUser),
+      ).rejects.toThrow(
+        new ForbiddenException(
+          'You do not have permission to cancel this booking',
+        ),
+      );
     });
 
-    it('should reject cancellation if booking has already been checked in', async () => {
+    it('should reject cancellation for all roles if booking has already been checked in', async () => {
       const booking = {
         id: 'booking-1',
         userId: ownerUser.sub,
+        eventId: 'event-1',
         status: BookingStatus.CONFIRMED,
         checkedInAt: new Date(),
       } as Booking;
 
-      const { manager } = createManagerMock({ booking });
-      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(booking);
+      eventRepository.findOne.mockResolvedValue({
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        startDate: futureDate,
+      } as Event);
 
       await expect(
         bookingsService.cancel('booking-1', ownerUser),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Cannot cancel a booking that has already been checked in',
+        ),
+      );
+
+      await expect(
+        bookingsService.cancel('booking-1', adminUser),
       ).rejects.toThrow(
         new BadRequestException(
           'Cannot cancel a booking that has already been checked in',

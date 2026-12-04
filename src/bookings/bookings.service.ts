@@ -14,9 +14,12 @@ import { DataSource, Repository } from 'typeorm';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { BookingStatus } from '../common/enums/booking-status.enum';
 import { EventStatus } from '../common/enums/event-status.enum';
+import { PaymentStatus } from '../common/enums/payment-status.enum';
 import { Role } from '../common/enums/role.enums';
 import { Event } from '../events/entities/event.entity';
 import { TicketTier } from '../events/entities/ticket-tier.entity';
+import { MailService } from '../mail/mail.service';
+import { PaymentsService } from '../payments/payments.service';
 import type { ExpireBookingJobData } from './bookings.processor';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { FilterBookingsDto } from './dto/filter-bookings.dto';
@@ -41,6 +44,8 @@ export class BookingsService {
     private readonly bookingsQueue: Queue<ExpireBookingJobData>,
     private readonly dataSource: DataSource,
     private readonly configService: ConfigService,
+    private readonly paymentsService: PaymentsService,
+    private readonly mailService: MailService,
   ) {}
 
   async create(userId: string, dto: CreateBookingDto): Promise<Booking> {
@@ -162,8 +167,95 @@ export class BookingsService {
     return booking;
   }
 
+  private assertCanCancelBooking(
+    booking: Booking,
+    event: Event | null,
+    user: JwtPayload,
+  ): void {
+    const isAdmin = user.role === Role.ADMIN;
+    const isEventOrganizer = Boolean(
+      event && user.role === Role.ORGANIZER && event.organizerId === user.sub,
+    );
+    const isOwner = booking.userId === user.sub;
+
+    if (!isAdmin && !isEventOrganizer && !isOwner) {
+      throw new ForbiddenException(
+        'You do not have permission to cancel this booking',
+      );
+    }
+
+    if (
+      booking.status === BookingStatus.CANCELLED ||
+      booking.status === BookingStatus.EXPIRED
+    ) {
+      throw new BadRequestException(
+        `Booking is already ${booking.status.toLowerCase()}`,
+      );
+    }
+
+    if (booking.checkedInAt) {
+      throw new BadRequestException(
+        'Cannot cancel a booking that has already been checked in',
+      );
+    }
+
+    if (
+      event &&
+      new Date(event.startDate) <= new Date() &&
+      !isAdmin &&
+      !isEventOrganizer
+    ) {
+      throw new BadRequestException(
+        'Cannot cancel a booking after the event has started',
+      );
+    }
+  }
+
   async cancel(id: string, user: JwtPayload): Promise<Booking> {
-    return this.dataSource.transaction(async (manager) => {
+    const initialBooking = await this.bookingRepository.findOne({
+      where: { id },
+    });
+
+    if (!initialBooking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    const initialEvent = await this.eventRepository.findOne({
+      where: { id: initialBooking.eventId },
+    });
+
+    this.assertCanCancelBooking(initialBooking, initialEvent, user);
+
+    let refundId: string | null = null;
+    let needsRefund = initialBooking.status === BookingStatus.CONFIRMED;
+
+    if (
+      initialBooking.status === BookingStatus.PENDING &&
+      initialBooking.stripePaymentIntentId
+    ) {
+      const piResult = await this.paymentsService.cancelPaymentIntent(
+        initialBooking.stripePaymentIntentId,
+      );
+      if (piResult === 'already_succeeded') {
+        needsRefund = true;
+      }
+    }
+
+    if (needsRefund) {
+      if (!initialBooking.stripePaymentIntentId) {
+        throw new BadRequestException(
+          'Confirmed booking is missing a Stripe PaymentIntent ID',
+        );
+      }
+
+      const refund = await this.paymentsService.createRefund(
+        initialBooking.stripePaymentIntentId,
+        `refund-${initialBooking.id}`,
+      );
+      refundId = refund.refundId;
+    }
+
+    const savedBooking = await this.dataSource.transaction(async (manager) => {
       const booking = await manager
         .createQueryBuilder(Booking, 'booking')
         .setLock('pessimistic_write')
@@ -174,34 +266,15 @@ export class BookingsService {
         throw new NotFoundException('Booking not found');
       }
 
-      if (user.role !== Role.ADMIN && booking.userId !== user.sub) {
-        throw new ForbiddenException(
-          'You do not have permission to cancel this booking',
-        );
-      }
-
-      if (
-        booking.status === BookingStatus.CANCELLED ||
-        booking.status === BookingStatus.EXPIRED
-      ) {
-        throw new BadRequestException(
-          `Booking is already ${booking.status.toLowerCase()}`,
-        );
-      }
-
-      if (booking.checkedInAt) {
-        throw new BadRequestException(
-          'Cannot cancel a booking that has already been checked in',
-        );
-      }
-
       const event = await manager.findOne(Event, {
         where: { id: booking.eventId },
       });
 
-      if (event && new Date(event.startDate) <= new Date()) {
-        throw new BadRequestException(
-          'Cannot cancel a booking after the event has started',
+      this.assertCanCancelBooking(booking, event, user);
+
+      if (booking.status === BookingStatus.CONFIRMED && !refundId) {
+        throw new ConflictException(
+          'Booking payment was just confirmed; please retry cancellation to process refund',
         );
       }
 
@@ -217,9 +290,25 @@ export class BookingsService {
         await manager.save(tier);
       }
 
+      const now = new Date();
       booking.status = BookingStatus.CANCELLED;
+      booking.cancelledAt = now;
+      booking.cancelledBy = user.sub;
+
+      if (refundId) {
+        booking.paymentStatus = PaymentStatus.REFUNDED;
+        booking.stripeRefundId = refundId;
+        booking.refundedAt = now;
+      }
+
       return manager.save(booking);
     });
+
+    await this.mailService.enqueueBookingCancellation(savedBooking.id, {
+      isRefunded: Boolean(refundId),
+    });
+
+    return savedBooking;
   }
 
   async findEventBookings(eventId: string, user: JwtPayload): Promise<Booking[]> {

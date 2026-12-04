@@ -7,16 +7,23 @@ import type { Transporter } from 'nodemailer';
 
 export const MAIL_QUEUE = 'mail';
 export const SEND_BOOKING_CONFIRMATION_JOB = 'send-booking-confirmation';
+export const SEND_BOOKING_CANCELLATION_JOB = 'send-booking-cancellation';
 
-export interface SendBookingConfirmationJobData {
+export interface BookingMailJobData {
   bookingId: string;
 }
 
-export interface SendBookingConfirmationEmailInput {
+export type SendBookingConfirmationJobData = BookingMailJobData;
+export type SendBookingCancellationJobData = BookingMailJobData;
+
+export interface SendBookingEmailInput {
   to: string;
   subject: string;
   html: string;
   text: string;
+}
+
+export interface SendBookingConfirmationEmailInput extends SendBookingEmailInput {
   qrBuffer: Buffer;
 }
 
@@ -29,7 +36,7 @@ export class MailService {
   constructor(
     private readonly configService: ConfigService,
     @InjectQueue(MAIL_QUEUE)
-    private readonly mailQueue: Queue<SendBookingConfirmationJobData>,
+    private readonly mailQueue: Queue<BookingMailJobData>,
   ) {
     const host = this.configService.get<string>('MAIL_HOST', 'localhost');
     const port = Number(this.configService.get<string>('MAIL_PORT', '1025'));
@@ -51,22 +58,46 @@ export class MailService {
     });
   }
 
+  private getDefaultJobOptions(jobId: string) {
+    return {
+      jobId,
+      attempts: 3,
+      backoff: {
+        type: 'exponential' as const,
+        delay: 5000,
+      },
+      removeOnComplete: true,
+      removeOnFail: false,
+    };
+  }
+
   async enqueueBookingConfirmation(bookingId: string): Promise<void> {
     await this.mailQueue.add(
       SEND_BOOKING_CONFIRMATION_JOB,
       { bookingId },
-      {
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 5000,
-        },
-        removeOnComplete: true,
-        removeOnFail: false,
-      },
+      this.getDefaultJobOptions(`booking-confirmation-${bookingId}`),
     );
 
     this.logger.log(`Enqueued confirmation email job for booking ${bookingId}`);
+  }
+
+  async enqueueBookingCancellation(
+    bookingId: string,
+    options?: { isRefunded?: boolean },
+  ): Promise<void> {
+    const jobId = options?.isRefunded
+      ? `booking-refund-${bookingId}`
+      : `booking-cancellation-${bookingId}`;
+
+    await this.mailQueue.add(
+      SEND_BOOKING_CANCELLATION_JOB,
+      { bookingId },
+      this.getDefaultJobOptions(jobId),
+    );
+
+    this.logger.log(
+      `Enqueued cancellation email job (${jobId}) for booking ${bookingId}`,
+    );
   }
 
   async sendBookingConfirmationEmail(
@@ -87,6 +118,18 @@ export class MailService {
           contentDisposition: 'inline',
         },
       ],
+    });
+  }
+
+  async sendBookingCancellationEmail(
+    input: SendBookingEmailInput,
+  ): Promise<void> {
+    await this.transporter.sendMail({
+      from: this.mailFrom,
+      to: input.to,
+      subject: input.subject,
+      html: input.html,
+      text: input.text,
     });
   }
 }

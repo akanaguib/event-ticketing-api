@@ -8,6 +8,7 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 import { BookingStatus } from '../../common/enums/booking-status.enum';
+import { PaymentStatus } from '../../common/enums/payment-status.enum';
 import { Event } from '../../events/entities/event.entity';
 import { TicketTier } from '../../events/entities/ticket-tier.entity';
 import { User } from '../../users/entities/user.entity';
@@ -67,6 +68,25 @@ export class Booking {
 
   @Column({ nullable: true })
   stripePaymentIntentId?: string;
+
+  @Column({
+    type: 'enum',
+    enum: PaymentStatus,
+    nullable: true,
+  })
+  paymentStatus?: PaymentStatus | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  stripeRefundId?: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  cancelledAt?: Date | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  cancelledBy?: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  refundedAt?: Date | null;
 
   @Column({ type: 'timestamptz', nullable: true })
   checkedInAt?: Date | null;

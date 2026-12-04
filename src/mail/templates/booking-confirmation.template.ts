@@ -1,3 +1,9 @@
+import {
+  escapeHtml,
+  formatEventDate,
+  type RenderedEmail,
+} from './template.utils';
+
 export interface BookingConfirmationTemplateData {
   attendeeName: string;
   eventTitle: string;
@@ -11,28 +17,7 @@ export interface BookingConfirmationTemplateData {
   ticketCode: string;
 }
 
-export interface RenderedEmail {
-  subject: string;
-  html: string;
-  text: string;
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function formatEventDate(date: Date): string {
-  return new Date(date).toLocaleString('en-US', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-    timeZone: 'UTC',
-  }) + ' UTC';
-}
+export type { RenderedEmail };
 
 export function buildBookingConfirmationEmail(
   data: BookingConfirmationTemplateData,

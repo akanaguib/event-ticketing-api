@@ -189,12 +189,18 @@ export class BookingsController {
 
   @Patch(':id/cancel')
   @ApiOperation({
-    summary: 'Cancel a booking and release tickets back to inventory',
+    summary:
+      'Cancel a booking (refunding Stripe if confirmed) and release tickets back to inventory',
   })
-  @ApiStandardResponse(Booking, { status: 200, description: 'Booking cancelled' })
+  @ApiStandardResponse(Booking, {
+    status: 200,
+    description: 'Booking cancelled (and refunded if confirmed)',
+  })
   @ApiStandardErrorResponse(400, 'Booking cannot be cancelled')
   @ApiStandardErrorResponse(403, 'Forbidden resource')
   @ApiStandardErrorResponse(404, 'Booking not found')
+  @ApiStandardErrorResponse(409, 'Booking payment state changed concurrently')
+  @ApiStandardErrorResponse(502, 'Stripe refund or payment cancellation failed')
   cancel(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: JwtPayload,

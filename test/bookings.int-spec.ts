@@ -14,6 +14,8 @@ import { Role } from '../src/common/enums/role.enums';
 import { getDatabaseConfig } from '../src/config/database.config';
 import { Event } from '../src/events/entities/event.entity';
 import { TicketTier } from '../src/events/entities/ticket-tier.entity';
+import { MailModule } from '../src/mail/mail.module';
+import { PaymentsModule } from '../src/payments/payments.module';
 import { User } from '../src/users/entities/user.entity';
 
 describe('BookingsService (Integration)', () => {
@@ -53,6 +55,8 @@ describe('BookingsService (Integration)', () => {
         BullModule.registerQueue({
           name: 'bookings',
         }),
+        MailModule,
+        PaymentsModule,
       ],
       providers: [BookingsService, BookingsProcessor],
     }).compile();
