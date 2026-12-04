@@ -72,6 +72,7 @@ jobs:
           GOOGLE_CALLBACK_URL=http://localhost:3000/api/auth/google/callback
           STRIPE_SECRET_KEY=sk_test_ci_placeholder
           STRIPE_WEBHOOK_SECRET=whsec_ci_placeholder
+          QR_SIGNING_SECRET=ci_qr_signing_secret_change_me
           EOF
 
       - name: Build application

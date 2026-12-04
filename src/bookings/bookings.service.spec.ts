@@ -1,9 +1,11 @@
 import { getQueueToken } from '@nestjs/bullmq';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
@@ -16,10 +18,17 @@ import { Event } from '../events/entities/event.entity';
 import { TicketTier } from '../events/entities/ticket-tier.entity';
 import { BookingsService } from './bookings.service';
 import { Booking } from './entities/booking.entity';
+import { signTicketCode, verifyQrToken } from './utils/ticket-qr.util';
 
 describe('BookingsService', () => {
+  const QR_SECRET = 'unit_test_qr_signing_secret';
   let bookingsService: BookingsService;
   let bookingsQueue: jest.Mocked<Queue>;
+  let bookingRepository: {
+    findAndCount: jest.Mock;
+    findOne: jest.Mock;
+    find: jest.Mock;
+  };
   let dataSource: { transaction: jest.Mock };
 
   const ownerUser: JwtPayload = {
@@ -32,6 +41,24 @@ describe('BookingsService', () => {
     sub: 'user-2',
     email: 'other@example.com',
     role: Role.USER,
+  };
+
+  const organizerUser: JwtPayload = {
+    sub: 'organizer-1',
+    email: 'organizer@example.com',
+    role: Role.ORGANIZER,
+  };
+
+  const otherOrganizerUser: JwtPayload = {
+    sub: 'organizer-2',
+    email: 'other-organizer@example.com',
+    role: Role.ORGANIZER,
+  };
+
+  const adminUser: JwtPayload = {
+    sub: 'admin-1',
+    email: 'admin@example.com',
+    role: Role.ADMIN,
   };
 
   const futureDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
@@ -101,11 +128,21 @@ describe('BookingsService', () => {
           provide: DataSource,
           useValue: dataSource,
         },
+        {
+          provide: ConfigService,
+          useValue: {
+            getOrThrow: jest.fn((key: string) => {
+              if (key === 'QR_SIGNING_SECRET') return QR_SECRET;
+              throw new Error(`Unexpected config key: ${key}`);
+            }),
+          },
+        },
       ],
     }).compile();
 
     bookingsService = module.get<BookingsService>(BookingsService);
     bookingsQueue = module.get(getQueueToken('bookings'));
+    bookingRepository = module.get(getRepositoryToken(Booking));
   });
 
   describe('create', () => {
@@ -319,6 +356,356 @@ describe('BookingsService', () => {
           'You do not have permission to cancel this booking',
         ),
       );
+    });
+
+    it('should reject cancellation if booking has already been checked in', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        status: BookingStatus.CONFIRMED,
+        checkedInAt: new Date(),
+      } as Booking;
+
+      const { manager } = createManagerMock({ booking });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.cancel('booking-1', ownerUser),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Cannot cancel a booking that has already been checked in',
+        ),
+      );
+    });
+  });
+
+  describe('getTicketQr', () => {
+    it('should return signed QR token and PNG data URL for a confirmed booking owner', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        status: BookingStatus.CONFIRMED,
+        ticketCode: 'TKT-ABCD1234-XYZ',
+        checkedInAt: null,
+      } as Booking;
+
+      bookingRepository.findOne.mockResolvedValue(booking);
+
+      const result = await bookingsService.getTicketQr('booking-1', ownerUser);
+
+      expect(result.bookingId).toBe('booking-1');
+      expect(result.ticketCode).toBe('TKT-ABCD1234-XYZ');
+      expect(verifyQrToken(result.qrToken, QR_SECRET)).toBe(
+        'TKT-ABCD1234-XYZ',
+      );
+      expect(result.qrCodeDataUrl).toMatch(/^data:image\/png;base64,/);
+      expect(result.checkedInAt).toBeNull();
+    });
+
+    it('should allow ADMIN to retrieve QR for another user confirmed booking', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        status: BookingStatus.CONFIRMED,
+        ticketCode: 'TKT-ADMIN-123',
+        checkedInAt: null,
+      } as Booking;
+
+      bookingRepository.findOne.mockResolvedValue(booking);
+
+      const result = await bookingsService.getTicketQr('booking-1', adminUser);
+      expect(result.ticketCode).toBe('TKT-ADMIN-123');
+    });
+
+    it('should throw NotFoundException (404) when booking does not exist', async () => {
+      bookingRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        bookingsService.getTicketQr('missing-id', ownerUser),
+      ).rejects.toThrow(new NotFoundException('Booking not found'));
+    });
+
+    it('should throw ForbiddenException (403) for non-owner non-admin', async () => {
+      bookingRepository.findOne.mockResolvedValue({
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        status: BookingStatus.CONFIRMED,
+      } as Booking);
+
+      await expect(
+        bookingsService.getTicketQr('booking-1', otherUser),
+      ).rejects.toThrow(
+        new ForbiddenException('You do not have access to this booking'),
+      );
+    });
+
+    it('should throw BadRequestException (400) when booking is not CONFIRMED', async () => {
+      bookingRepository.findOne.mockResolvedValue({
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        status: BookingStatus.PENDING,
+      } as Booking);
+
+      await expect(
+        bookingsService.getTicketQr('booking-1', ownerUser),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Only confirmed bookings have a ticket QR code (current status: PENDING)',
+        ),
+      );
+    });
+  });
+
+  describe('checkIn', () => {
+    const validTicketCode = 'TKT-VALID123-ABC';
+    const validQrToken = signTicketCode(validTicketCode, QR_SECRET);
+    const futureEndDate = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+    it('should reject invalid or tampered QR token before querying PostgreSQL', async () => {
+      const tampered = `${validTicketCode}.tampered_signature`;
+
+      await expect(
+        bookingsService.checkIn(tampered, organizerUser),
+      ).rejects.toThrow(
+        new BadRequestException('Invalid or tampered QR ticket token'),
+      );
+
+      await expect(
+        bookingsService.checkIn('no-dot-token', organizerUser),
+      ).rejects.toThrow(
+        new BadRequestException('Invalid or tampered QR ticket token'),
+      );
+
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('should verify signature, lock booking, and check in as event owner ORGANIZER', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        ticketTierId: 'tier-1',
+        quantity: 2,
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+        checkedInAt: null,
+        checkedInBy: null,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        title: 'Tech Summit',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        startDate: futureDate,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager, bookingQb } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue({
+        ...booking,
+        ticketTier: { id: 'tier-1', name: 'VIP' },
+        user: {
+          id: ownerUser.sub,
+          fullName: 'Test Attendee',
+          email: ownerUser.email,
+        },
+      });
+
+      const result = await bookingsService.checkIn(validQrToken, organizerUser);
+
+      expect(bookingQb.setLock).toHaveBeenCalledWith('pessimistic_write');
+      expect(booking.checkedInAt).toBeInstanceOf(Date);
+      expect(booking.checkedInBy).toBe(organizerUser.sub);
+      expect(result).toMatchObject({
+        bookingId: 'booking-1',
+        ticketCode: validTicketCode,
+        quantity: 2,
+        status: BookingStatus.CONFIRMED,
+        checkedInBy: organizerUser.sub,
+        ticketTier: { id: 'tier-1', name: 'VIP' },
+        attendee: {
+          id: ownerUser.sub,
+          fullName: 'Test Attendee',
+          email: ownerUser.email,
+        },
+      });
+    });
+
+    it('should allow ADMIN to check in a booking for any organizer event', async () => {
+      const booking = {
+        id: 'booking-1',
+        userId: ownerUser.sub,
+        eventId: 'event-1',
+        quantity: 1,
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+        checkedInAt: null,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        title: 'Tech Summit',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        startDate: futureDate,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+      bookingRepository.findOne.mockResolvedValue(null);
+
+      const result = await bookingsService.checkIn(validQrToken, adminUser);
+
+      expect(result.checkedInBy).toBe(adminUser.sub);
+      expect(result.checkedInAt).toBeInstanceOf(Date);
+    });
+
+    it('should throw ForbiddenException (403) when a different organizer owns the event', async () => {
+      const booking = {
+        id: 'booking-1',
+        eventId: 'event-1',
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, otherOrganizerUser),
+      ).rejects.toThrow(
+        new ForbiddenException(
+          'You do not have permission to check in tickets for this event',
+        ),
+      );
+    });
+
+    it('should throw ConflictException (409) when booking is already checked in', async () => {
+      const checkedInAt = new Date('2026-12-01T12:00:00.000Z');
+      const booking = {
+        id: 'booking-1',
+        eventId: 'event-1',
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+        checkedInAt,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, organizerUser),
+      ).rejects.toThrow(
+        new ConflictException(
+          `Booking was already checked in at ${checkedInAt.toISOString()}`,
+        ),
+      );
+    });
+
+    it('should throw BadRequestException (400) when event has already ended', async () => {
+      const booking = {
+        id: 'booking-1',
+        eventId: 'event-1',
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+        checkedInAt: null,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        endDate: new Date(Date.now() - 60_000),
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, organizerUser),
+      ).rejects.toThrow(
+        new BadRequestException('Cannot check in after the event has ended'),
+      );
+    });
+
+    it('should throw BadRequestException (400) when booking is not CONFIRMED', async () => {
+      const booking = {
+        id: 'booking-1',
+        eventId: 'event-1',
+        status: BookingStatus.PENDING,
+        ticketCode: validTicketCode,
+        checkedInAt: null,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        status: EventStatus.PUBLISHED,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, organizerUser),
+      ).rejects.toThrow(
+        new BadRequestException('Cannot check in a booking with status PENDING'),
+      );
+    });
+
+    it('should throw BadRequestException (400) when event is not PUBLISHED', async () => {
+      const booking = {
+        id: 'booking-1',
+        eventId: 'event-1',
+        status: BookingStatus.CONFIRMED,
+        ticketCode: validTicketCode,
+        checkedInAt: null,
+      } as Booking;
+
+      const event = {
+        id: 'event-1',
+        organizerId: organizerUser.sub,
+        status: EventStatus.CANCELLED,
+        endDate: futureEndDate,
+      } as Event;
+
+      const { manager } = createManagerMock({ booking, event });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, organizerUser),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Cannot check in tickets for an event that is not published',
+        ),
+      );
+    });
+
+    it('should throw NotFoundException (404) when booking does not exist in database', async () => {
+      const { manager } = createManagerMock({ booking: null });
+      dataSource.transaction.mockImplementation((cb) => cb(manager));
+
+      await expect(
+        bookingsService.checkIn(validQrToken, organizerUser),
+      ).rejects.toThrow(new NotFoundException('Booking not found'));
     });
   });
 });

@@ -68,6 +68,12 @@ export class Booking {
   @Column({ nullable: true })
   stripePaymentIntentId?: string;
 
+  @Column({ type: 'timestamptz', nullable: true })
+  checkedInAt?: Date | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  checkedInBy?: string | null;
+
   @CreateDateColumn()
   createdAt: Date;
 

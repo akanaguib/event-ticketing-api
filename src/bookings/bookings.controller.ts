@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -21,6 +23,7 @@ import {
   ApiStandardResponse,
 } from '../common/swagger/api-response.decorator';
 import { BookingsService } from './bookings.service';
+import { CheckInBookingDto } from './dto/check-in-booking.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { FilterBookingsDto } from './dto/filter-bookings.dto';
 import { Booking } from './entities/booking.entity';
@@ -79,6 +82,97 @@ export class BookingsController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.bookingsService.findEventBookings(eventId, user);
+  }
+
+  @Post('check-in')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(RolesGuard)
+  @Roles(Role.ORGANIZER, Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Verify signed QR token and check in a confirmed booking (Event Owner/Admin)',
+  })
+  @ApiStandardResponse(undefined, {
+    status: 200,
+    description: 'Booking checked in successfully',
+    dataSchema: {
+      type: 'object',
+      properties: {
+        bookingId: { type: 'string', format: 'uuid' },
+        ticketCode: { type: 'string' },
+        quantity: { type: 'number' },
+        status: { type: 'string', example: 'CONFIRMED' },
+        checkedInAt: { type: 'string', format: 'date-time' },
+        checkedInBy: { type: 'string', format: 'uuid' },
+        event: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            title: { type: 'string' },
+            startDate: { type: 'string', format: 'date-time' },
+            endDate: { type: 'string', format: 'date-time' },
+          },
+        },
+        ticketTier: {
+          type: 'object',
+          nullable: true,
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            name: { type: 'string' },
+          },
+        },
+        attendee: {
+          type: 'object',
+          nullable: true,
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            fullName: { type: 'string' },
+            email: { type: 'string' },
+          },
+        },
+      },
+    },
+  })
+  @ApiStandardErrorResponse(
+    400,
+    'Invalid QR token, booking not confirmed, or event has ended',
+  )
+  @ApiStandardErrorResponse(403, 'Forbidden resource')
+  @ApiStandardErrorResponse(404, 'Booking not found')
+  @ApiStandardErrorResponse(409, 'Booking already checked in')
+  checkIn(
+    @Body() checkInBookingDto: CheckInBookingDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.bookingsService.checkIn(checkInBookingDto.qrToken, user);
+  }
+
+  @Get(':id/qr')
+  @ApiOperation({
+    summary: 'Get signed QR token and PNG data URL for a confirmed booking',
+  })
+  @ApiStandardResponse(undefined, {
+    status: 200,
+    description: 'Booking QR ticket payload',
+    dataSchema: {
+      type: 'object',
+      properties: {
+        bookingId: { type: 'string', format: 'uuid' },
+        ticketCode: { type: 'string' },
+        qrToken: { type: 'string' },
+        qrCodeDataUrl: { type: 'string' },
+        checkedInAt: { type: 'string', format: 'date-time', nullable: true },
+      },
+    },
+  })
+  @ApiStandardErrorResponse(400, 'Booking is not confirmed')
+  @ApiStandardErrorResponse(403, 'Forbidden resource')
+  @ApiStandardErrorResponse(404, 'Booking not found')
+  getTicketQr(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.bookingsService.getTicketQr(id, user);
   }
 
   @Get(':id')

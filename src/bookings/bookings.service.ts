@@ -1,10 +1,12 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Queue } from 'bullmq';
 import { randomBytes } from 'crypto';
@@ -19,6 +21,12 @@ import type { ExpireBookingJobData } from './bookings.processor';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { FilterBookingsDto } from './dto/filter-bookings.dto';
 import { Booking } from './entities/booking.entity';
+import {
+  generateQrBuffer,
+  generateQrDataUrl,
+  signTicketCode,
+  verifyQrToken,
+} from './utils/ticket-qr.util';
 
 const RESERVATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -32,6 +40,7 @@ export class BookingsService {
     @InjectQueue('bookings')
     private readonly bookingsQueue: Queue<ExpireBookingJobData>,
     private readonly dataSource: DataSource,
+    private readonly configService: ConfigService,
   ) {}
 
   async create(userId: string, dto: CreateBookingDto): Promise<Booking> {
@@ -180,6 +189,12 @@ export class BookingsService {
         );
       }
 
+      if (booking.checkedInAt) {
+        throw new BadRequestException(
+          'Cannot cancel a booking that has already been checked in',
+        );
+      }
+
       const event = await manager.findOne(Event, {
         where: { id: booking.eventId },
       });
@@ -225,5 +240,147 @@ export class BookingsService {
       relations: { ticketTier: true },
       order: { createdAt: 'DESC' },
     });
+  }
+
+  private getQrSigningSecret(): string {
+    return this.configService.getOrThrow<string>('QR_SIGNING_SECRET');
+  }
+
+  generateSignedQrToken(ticketCode: string): string {
+    return signTicketCode(ticketCode, this.getQrSigningSecret());
+  }
+
+  async generateTicketQrBuffer(ticketCode: string): Promise<Buffer> {
+    const qrToken = this.generateSignedQrToken(ticketCode);
+    return generateQrBuffer(qrToken);
+  }
+
+  async getTicketQr(id: string, user: JwtPayload) {
+    const booking = await this.bookingRepository.findOne({
+      where: { id },
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    if (user.role !== Role.ADMIN && booking.userId !== user.sub) {
+      throw new ForbiddenException('You do not have access to this booking');
+    }
+
+    if (booking.status !== BookingStatus.CONFIRMED) {
+      throw new BadRequestException(
+        `Only confirmed bookings have a ticket QR code (current status: ${booking.status})`,
+      );
+    }
+
+    const qrToken = this.generateSignedQrToken(booking.ticketCode);
+    const qrCodeDataUrl = await generateQrDataUrl(qrToken);
+
+    return {
+      bookingId: booking.id,
+      ticketCode: booking.ticketCode,
+      qrToken,
+      qrCodeDataUrl,
+      checkedInAt: booking.checkedInAt ?? null,
+    };
+  }
+
+  async checkIn(qrToken: string, user: JwtPayload) {
+    const ticketCode = verifyQrToken(qrToken, this.getQrSigningSecret());
+    if (!ticketCode) {
+      throw new BadRequestException('Invalid or tampered QR ticket token');
+    }
+
+    const { savedBooking, event } = await this.dataSource.transaction(
+      async (manager) => {
+        const booking = await manager
+          .createQueryBuilder(Booking, 'booking')
+          .setLock('pessimistic_write')
+          .where('booking.ticketCode = :ticketCode', { ticketCode })
+          .getOne();
+
+        if (!booking) {
+          throw new NotFoundException('Booking not found');
+        }
+
+        const targetEvent = await manager.findOne(Event, {
+          where: { id: booking.eventId },
+        });
+
+        if (!targetEvent) {
+          throw new NotFoundException('Event not found');
+        }
+
+        if (user.role !== Role.ADMIN && targetEvent.organizerId !== user.sub) {
+          throw new ForbiddenException(
+            'You do not have permission to check in tickets for this event',
+          );
+        }
+
+        if (targetEvent.status !== EventStatus.PUBLISHED) {
+          throw new BadRequestException(
+            'Cannot check in tickets for an event that is not published',
+          );
+        }
+
+        if (new Date() > new Date(targetEvent.endDate)) {
+          throw new BadRequestException(
+            'Cannot check in after the event has ended',
+          );
+        }
+
+        if (booking.status !== BookingStatus.CONFIRMED) {
+          throw new BadRequestException(
+            `Cannot check in a booking with status ${booking.status}`,
+          );
+        }
+
+        if (booking.checkedInAt) {
+          throw new ConflictException(
+            `Booking was already checked in at ${new Date(booking.checkedInAt).toISOString()}`,
+          );
+        }
+
+        booking.checkedInAt = new Date();
+        booking.checkedInBy = user.sub;
+        const saved = await manager.save(booking);
+
+        return { savedBooking: saved, event: targetEvent };
+      },
+    );
+
+    const bookingDetails = await this.bookingRepository.findOne({
+      where: { id: savedBooking.id },
+      relations: { ticketTier: true, user: true },
+    });
+
+    return {
+      bookingId: savedBooking.id,
+      ticketCode: savedBooking.ticketCode,
+      quantity: savedBooking.quantity,
+      status: savedBooking.status,
+      checkedInAt: savedBooking.checkedInAt,
+      checkedInBy: savedBooking.checkedInBy,
+      event: {
+        id: event.id,
+        title: event.title,
+        startDate: event.startDate,
+        endDate: event.endDate,
+      },
+      ticketTier: bookingDetails?.ticketTier
+        ? {
+            id: bookingDetails.ticketTier.id,
+            name: bookingDetails.ticketTier.name,
+          }
+        : null,
+      attendee: bookingDetails?.user
+        ? {
+            id: bookingDetails.user.id,
+            fullName: bookingDetails.user.fullName,
+            email: bookingDetails.user.email,
+          }
+        : null,
+    };
   }
 }
