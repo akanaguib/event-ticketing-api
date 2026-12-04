@@ -103,7 +103,7 @@ All Stripe SDK calls (`paymentIntents.create`, `paymentIntents.retrieve`, `payme
 5. **Input Validation & Sanitization:** All incoming payloads MUST use strict DTOs with `class-validator` and `class-transformer`. Never bypass the global `ValidationPipe`.
 6. **Response Envelope:** Rely on the global `TransformInterceptor` and `AllExceptionsFilter` in `src/common/`. Do not wrap controller responses manually in `{ success, data, statusCode }` objects.
 7. **Testing & Linting:** Any new feature or service modification must include corresponding unit tests (`*.spec.ts`) and pass `npm run lint` (`npx oxlint src/ test/`), `npm run build`, and the test suites.
-8. **Living Documentation:** Whenever new features, endpoints, schema changes, or architectural decisions are introduced, keep `CHANGELOG.md`, `docs/architecture.md`, and `docs/adr/` (new or updated ADRs indexed in `docs/adr/README.md`) synchronized with the codebase.
+8. **Living Documentation:** Whenever new features, endpoints, schema changes, or architectural decisions are introduced, keep `CHANGELOG.md`, `docs/architecture.md`, and `docs/adr/` (new or updated ADRs indexed in `docs/adr/README.md`) synchronized with the codebase, and update `README.md` whenever major user-facing features, setup steps, or top-level docs change.
 
 ## 8. Verification Commands & Current Test Suites
 Run with Node.js 24+ (and PostgreSQL + Redis running with `.env.test` configured for integration/E2E tests):
